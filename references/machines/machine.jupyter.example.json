@@ -1,32 +1,67 @@
 {
   "slurm": {
-    "nodes": ["worker-a", "worker-b"],
-    "prefix": "/example/env",
-    "activation": "/example/activate.sh",
-    "spec": "analysis",
+    "nodes": [
+      "worker-a",
+      "worker-b"
+    ],
     "limit": 1200,
-    "resources": ["--partition=example", "--nodes=1", "--ntasks=1", "--cpus-per-task=1", "--mem=2G", "--time=00:22:00"]
+    "resources": [
+      "--partition=example",
+      "--nodes=1",
+      "--ntasks=1",
+      "--cpus-per-task=1",
+      "--mem=2G",
+      "--time=00:22:00"
+    ],
+    "allowed_environments": [
+      "primary",
+      "alternate"
+    ]
   },
   "sge": {
-    "nodes": ["worker-c"],
-    "prefix": "/example/env",
-    "activation": "/example/activate.sh",
-    "spec": "analysis",
+    "nodes": [
+      "worker-c"
+    ],
     "limit": 1200,
-    "resources": ["-q", "example.q", "-l", "h_rt=00:22:00"]
+    "resources": [
+      "-q",
+      "example.q",
+      "-l",
+      "h_rt=00:22:00"
+    ],
+    "allowed_environments": [
+      "primary"
+    ]
   },
   "direct": {
-    "nodes": ["dedicated"],
-    "prefix": "/example/env",
-    "activation": "/example/activate.sh",
-    "spec": "analysis",
-    "limit": 1200
+    "nodes": [
+      "dedicated"
+    ],
+    "limit": 1200,
+    "allowed_environments": [
+      "primary",
+      "alternate"
+    ]
   },
   "tmux": {
-    "nodes": ["example"],
-    "prefix": "/example/env",
-    "activation": "/example/activate.sh",
-    "spec": "analysis",
-    "limit": 1200
+    "nodes": [
+      "example"
+    ],
+    "limit": 1200,
+    "allowed_environments": [
+      "primary"
+    ]
+  },
+  "environments": {
+    "primary": {
+      "prefix": "/example/env",
+      "activation": "/example/activate.sh",
+      "spec": "analysis"
+    },
+    "alternate": {
+      "spec": "python3",
+      "activation": "/example/activate-other.sh",
+      "prefix": "/example/other"
+    }
   }
 }

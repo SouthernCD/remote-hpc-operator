@@ -24,6 +24,52 @@ def label(value):
     return value
 
 
+def resolve_rule(policy, mode, settings):
+    """Resolve only approved triples. Hash the selected rule, never the whole catalog."""
+    require(mode in ("direct", "slurm", "tmux", "sge") and mode in policy, "mode unavailable")
+    rule = dict(policy[mode])
+    fields = {"activation", "prefix", "spec"}
+    name = settings.get("environment")
+    kernel = settings.get("kernel", {})
+    server = settings.get("server", {})
+    spec = kernel.get("kernelspec_name")
+    prefix = server.get("prefix")
+    allowed = rule.pop("allowed_environments", None)
+    if allowed is None:
+        require(fields <= rule.keys(), "incomplete legacy rule")
+        require(name is None or name == Path(rule["prefix"]).name, "unknown environment")
+    else:
+        require(not fields.intersection(rule), "mixed environment formats")
+        require(isinstance(allowed, list) and allowed and len(set(allowed)) == len(allowed),
+                "invalid environment list")
+        catalog = policy["environments"]
+        choices = {}
+        for key in allowed:
+            entry = catalog.get(label(key))
+            require(isinstance(entry, dict) and set(entry) == fields, "invalid environment entry")
+            choices[key] = entry
+        if name is not None:
+            require(label(name) in choices, "environment not approved for mode")
+            entry = choices[name]
+        else:
+            matches = [e for e in choices.values() if (e["prefix"], e["spec"]) == (prefix, spec)]
+            require(len(matches) == 1, "need a unique approved prefix and kernelspec")
+            entry = matches[0]
+        rule.update(entry)
+    require(name is not None or (prefix and spec), "missing environment selection")
+    require(prefix is None or prefix == rule["prefix"], "wrong server")
+    require(spec is None or spec == rule["spec"], "wrong spec")
+    require(settings.get("same_environment", True) is True, "split environments unsupported")
+    for section in (server, kernel):
+        nested = section.get("environment", {})
+        for source in (section, nested):
+            require(source.get("activation_script", rule["activation"]) == rule["activation"],
+                    "wrong activation")
+            require(source.get("prefix", rule["prefix"]) == rule["prefix"], "wrong prefix")
+        require(nested.get("name", name) == name, "environment conflict")
+    return rule
+
+
 class Host:
     def __init__(self, config):
         remote, settings = config["remote"], config["jupyter"]
@@ -35,7 +81,7 @@ class Host:
             require((PRIVATE/required).is_file(), "missing private profile")
         policy = json.loads((PRIVATE / (machine + ".jupyter.json")).read_text())
         mode = self.mode = settings["strategy"]
-        self.rule = rule = policy[mode]
+        self.rule = rule = resolve_rule(policy, mode, settings)
         if mode in ("slurm", "sge"):
             require(row["scheduler"] == mode, "scheduler mismatch")
         elif mode == "direct":
@@ -50,11 +96,9 @@ class Host:
         self.rel = str(Path(self.cwd).relative_to(row["remote_work_root"]))
         require(self.rel != "." and re.fullmatch(r"[/a-zA-Z0-9_.-]+", self.cwd) and ".." not in self.cwd, "unsafe root")
         require(self.cwd.startswith("/") and self.cwd == str(Path(self.cwd)), "noncanonical root")
-        require(rule["spec"] == settings["kernel"]["kernelspec_name"], "wrong spec")
-        require(rule["prefix"] == settings["server"]["prefix"], "wrong server")
         seconds = int(settings["seconds"])
         wait = int(settings["cell_timeout"])
-        port, span = settings["remote_port"], settings["span"]
+        port, span = settings.get("remote_port", 18880), settings.get("span", 100)
         require(10 <= wait < seconds-10 and seconds <= rule["limit"], "invalid time")
         require(1024 <= port < port+span <= 65536 and span <= 100, "invalid range")
         self.settings = dict(nodes=rule["nodes"], spec=rule["spec"], prefix=rule["prefix"],

@@ -127,6 +127,7 @@ uv pip check --python "$client/bin/python"
 "$client/bin/python" -I -c 'from mcp.server.mcpserver import MCPServer; import jupyter_server, jupyter_collaboration'
 mountpoint -q "$HOME/GoogleDrive" || exit 1
 cd "$HOME/GoogleDrive/$PROJECT"
+"$R/scripts/notebookctl" validate "$PWD" "$NOTEBOOK"
 "$R/scripts/notebookctl" status "$PWD" "$NOTEBOOK"
 ```
 

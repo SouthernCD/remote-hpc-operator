@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -95,10 +96,21 @@ def start():
     for offset in range(cfg["span"]):
         port = cfg["port"] + offset
         url = "http://127.0.0.1:" + str(port)
+        # Serialize cooperating starters in the same network namespace until
+        # the actual authenticated listener is ready. No stale files on crash.
+        lease = socket.socket(socket.AF_UNIX)
+        try:
+            lease.bind(f"\0managed-jupyter-{os.getuid()}-{port}")
+        except OSError as exc:
+            lease.close()
+            if exc.errno == errno.EADDRINUSE:
+                continue
+            raise
         with socket.socket() as probe:
             try:
                 probe.bind(("127.0.0.1", port))
             except OSError:
+                lease.close()
                 continue
         server = subprocess.Popen([
             sys.executable, "-m", "jupyter_server", "--no-browser",
@@ -123,6 +135,7 @@ def start():
                 require(exc.code in (401, 403), "unexpected auth response")
             else:
                 raise RuntimeError("anonymous access")
+            lease.close()
             return dict(host=host, pid=server.pid, port=port, run=run,
                         prefix=sys.prefix, cwd=cfg["cwd"], spec=cfg["spec"],
                         job=os.getenv("SLURM_JOB_ID") or os.getenv("JOB_ID"),

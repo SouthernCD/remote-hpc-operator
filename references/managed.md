@@ -19,9 +19,17 @@ cp -n "$H/references/machines/machine.jupyter.example.json" "$D/$MACHINE.jupyter
 jq -e 'type == "object"' "$D/$MACHINE.jupyter.json"
 ```
 
-Delete every unapproved strategy from the private copy. Use one verified rule per available mode. Record the short OS hostnames in nodes, including scheduler-to-OS aliases in the profile. Specify absolute activation and environment prefix, registered kernelspec, maximum seconds and exact scheduler argument vector. Include CPUs, memory, account, queue and time where required. Leave shutdown margin between service and queue limits. Install software only on the designated installation node with explicit authorization. Check for Jupyter Server, ipykernel, Tornado and a functioning registered Python kernelspec first. Use the project's documented activation and package lock. Incompatible versions require a separate reviewed profile.
+Delete every unapproved strategy from the private copy. Use one resource rule per mode with a list of approved environment names. Record the short OS hostnames in nodes, including scheduler-to-OS aliases in the profile. Specify absolute activation and environment prefix, registered kernelspec, maximum seconds and exact scheduler argument vector. Include CPUs, memory, account, queue and time where required. Leave shutdown margin between service and queue limits. Install software only on the designated installation node with explicit authorization. Check for Jupyter Server, ipykernel, Tornado and a functioning registered Python kernelspec first. Use the project's documented activation and package lock. Incompatible versions require a separate reviewed profile.
 
-私有 JSON 只留获准策略。一个模式一套已核验的软件及资源组合。不同课题若需要不同软件，可为同一真实入口建立独立、经核验的私有机器别名和对应索引记录。不得用别名扩大权限。配置实际短主机名、激活脚本、软件环境、内核名、最大秒数和调度参数，预留退出余量。安装节点和计算节点分别记录。软件缺失时先报告，按授权在安装节点复用或安装。
+私有 JSON 只留获准策略。同一机器按模式保存节点和资源限制，每个模式可以允许多套已核验环境。无需添加别名。配置实际短主机名、激活脚本、软件环境、内核名、最大秒数和调度参数，预留退出余量。安装节点和计算节点分别记录。软件缺失时先报告，按授权在安装节点复用或安装。
+
+### Multiple environments · 多环境白名单
+
+Keep the top-level environments catalog private. Each entry contains exactly prefix, activation and spec. Reference its key in allowed_environments on each approved strategy. Select the key with jupyter.environment in the project. A project cannot inject a script, node or scheduler option. Use distinct project IDs and roots for separate servers. Servers and kernels still use the same environment within one project.
+
+旧版每个模式直接写 prefix、activation 和 spec 的配置仍可用。迁移时把这三项原值移至 environments 中的一个命名条目，模式保留原节点、资源和时限，用 allowed_environments 引用该条目。不要混用两种格式。未写环境名的旧托管项目必须能用 prefix 和 kernelspec 唯一匹配。运行摘要只计算实际选中的规则，新增无关环境不会导致旧记录失效。核对软件索引、激活脚本、解释器、Jupyter Server 和 kernelspec 后再加入对应模式，不能只凭名称猜路径。
+
+The broker reserves each candidate with a Linux abstract Unix socket scoped to the user and network namespace, then checks TCP binding and the authenticated child listener. A competing managed startup skips a reserved port. No stale lease file remains on exit. On exhaustion or an external bind race, inspect the run without killing a listener or automatically resubmitting.
 
 | Mode | Admission and evidence · 选择与证据 |
 |---|---|

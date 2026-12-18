@@ -110,3 +110,53 @@ class HostTests(unittest.TestCase):
             self.assertEqual(self.host.request({"action":"check"})["kernel_id"],"new")
             worker.join(4)
         self.assertFalse((directory/"claim").exists())
+
+    def catalog(self):
+        file = nh.PRIVATE/"sample.jupyter.json"
+        policy = json.loads(file.read_text())
+        old = policy["slurm"]
+        env = {key:old.pop(key) for key in ("activation","prefix","spec")}
+        policy["environments"] = {"first":env, "second":dict(env,prefix="/second",activation="/activate-two")}
+        old["allowed_environments"] = ["first","second"]
+        file.write_text(json.dumps(policy))
+        return policy
+
+    def test_stable_existing_run(self):
+        self.catalog()
+        self.assertEqual(nh.Host(self.cfg).version,self.host.version)
+
+    def test_named_environment_and_defaults(self):
+        self.catalog()
+        opts = self.cfg["jupyter"]
+        for key in ("server","kernel","remote_port","span"):
+            del opts[key]
+        opts["environment"]="second"
+        host=nh.Host(self.cfg)
+        self.assertEqual(host.settings["prefix"],"/second")
+        self.assertEqual(host.rule["activation"],"/activate-two")
+        self.assertEqual(host.settings["span"],100)
+
+    def test_wrong_mode_or_environment(self):
+        self.catalog()
+        for name in ("second","unknown"):
+            self.cfg["jupyter"]["environment"]=name
+            with self.assertRaises(ValueError):
+                nh.Host(self.cfg)
+
+    def test_cannot_override_node_or_activation(self):
+        policy=self.catalog()
+        self.cfg["jupyter"]["server"]["activation_script"]="/untrusted"
+        with self.assertRaises(ValueError):
+            nh.Host(self.cfg)
+        del self.cfg["jupyter"]["server"]["activation_script"]
+        policy["environments"]["first"]["nodes"]=["other"]
+        (nh.PRIVATE/"sample.jupyter.json").write_text(json.dumps(policy))
+        with self.assertRaises(ValueError):
+            nh.Host(self.cfg)
+
+    def test_ambiguous_legacy_pair(self):
+        policy=self.catalog()
+        policy["environments"]["second"]=policy["environments"]["first"]
+        (nh.PRIVATE/"sample.jupyter.json").write_text(json.dumps(policy))
+        with self.assertRaises(ValueError):
+            nh.Host(self.cfg)
