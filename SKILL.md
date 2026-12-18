@@ -3,6 +3,14 @@ name: remote-hpc-operator
 description: Use this skill to operate the user's documented HPC, workstation, or local Mac environments, including software organization, execution, file transfer, and scheduler workflows where applicable.
 ---
 
+## 首次安装与灾后恢复 · First install and recovery
+
+Read [the bilingual rebuild guide](references/bootstrap.md) and [managed Jupyter v1](references/managed.md) before setup, upgrade or recovery. Keep private settings outside Git. Verify the real mount, host identity, software, current authorization and allocation. No local scientific kernels. No automatic service on project open or editing.
+
+For managed notebook tasks use the private allowlist and the paired research skill. Default to the recorded scheduler. Direct execution requires a designated node and explicit selection. The only existing-server exception requires an approved profile, explicit selection and [the bounded tmux wrapper](references/existing-tmux-submission.md). Never fall back to another route.
+
+先核对本次目标和私有档案。共享文件系统允许时由授权节点运行服务。调度、私有直连和已有 tmux 是独立策略。控制作业与实际服务分开核验。
+
 # Remote HPC Operator
 
 ## Machine Selection

@@ -1,0 +1,9 @@
+# Copy only into private config after verifying the existing socket and user grant.
+TMUX_MODE_ENABLED=no
+TMUX_PRESERVE_SERVER=yes
+TMUX_NODE=example
+TMUX_SOCKET=/example/existing
+TMUX_OWNER_UID=0000
+TMUX_ACCOUNT=example
+TMUX_PARTITION=example
+TMUX_QOS=example

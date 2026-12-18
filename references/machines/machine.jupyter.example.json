@@ -1,0 +1,32 @@
+{
+  "slurm": {
+    "nodes": ["worker-a", "worker-b"],
+    "prefix": "/example/env",
+    "activation": "/example/activate.sh",
+    "spec": "analysis",
+    "limit": 1200,
+    "resources": ["--partition=example", "--nodes=1", "--ntasks=1", "--cpus-per-task=1", "--mem=2G", "--time=00:22:00"]
+  },
+  "sge": {
+    "nodes": ["worker-c"],
+    "prefix": "/example/env",
+    "activation": "/example/activate.sh",
+    "spec": "analysis",
+    "limit": 1200,
+    "resources": ["-q", "example.q", "-l", "h_rt=00:22:00"]
+  },
+  "direct": {
+    "nodes": ["dedicated"],
+    "prefix": "/example/env",
+    "activation": "/example/activate.sh",
+    "spec": "analysis",
+    "limit": 1200
+  },
+  "tmux": {
+    "nodes": ["example"],
+    "prefix": "/example/env",
+    "activation": "/example/activate.sh",
+    "spec": "analysis",
+    "limit": 1200
+  }
+}
