@@ -79,3 +79,34 @@ class HostTests(unittest.TestCase):
         with patch.object(self.host,"shell",return_value="a"*32+"\nold\n123\nready\n{}"):
             with self.assertRaises(ValueError):
                 self.host.status()
+
+    def test_check_releases_exact_claim(self):
+        import threading
+        import time
+        run = "d"*32
+        self.host.run = run
+        directory = Path(self.host.base)/run
+        directory.mkdir(parents=True)
+        directory.parent.chmod(0o700)
+
+        def local(script, data, timeout):
+            return subprocess.check_output(["bash","-c",script],input=data,timeout=5).decode()
+
+        def respond():
+            for _ in range(100):
+                for request in directory.glob("*.request"):
+                    key = (directory/"claim/id").read_text()
+                    if key != request.stem:
+                        return
+                    (directory/"claim/id").unlink()
+                    (directory/"claim").rmdir()
+                    request.with_suffix(".reply").write_text('{"kernel_id":"new"}')
+                    return
+                time.sleep(0.02)
+
+        with patch.object(self.host,"status",return_value={"state":"ready"}), patch.object(self.host,"shell",side_effect=local):
+            worker = threading.Thread(target=respond)
+            worker.start()
+            self.assertEqual(self.host.request({"action":"check"})["kernel_id"],"new")
+            worker.join(4)
+        self.assertFalse((directory/"claim").exists())

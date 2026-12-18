@@ -189,7 +189,7 @@ mkdir claim || exit 12
 test ! -e uncertain
 test ! -e exit
 test ! -e stop
-echo {key} > claim/id
+printf %s {key} > claim/id
 sed "1s/^{{/{{\\\"created\\\":$(date +%s),/" > {key}.tmp
 mv {key}.tmp {key}.request
 for i in $(seq 1 {wait}); do

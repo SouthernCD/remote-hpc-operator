@@ -239,7 +239,7 @@ try:
                     publish("uncertain", request.name)
             # Persist completion before releasing ownership, even on SSH loss.
             publish(request.with_suffix(".reply"), response)
-            if Path("claim").is_dir() and Path("claim/id").read_text() == request.stem:
+            if Path("claim").is_dir() and Path("claim/id").read_text().strip() == request.stem:
                 Path("claim/id").unlink()
                 Path("claim").rmdir()
             active.unlink()
