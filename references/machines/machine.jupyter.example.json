@@ -4,53 +4,95 @@
       "worker-a",
       "worker-b"
     ],
-    "limit": 1200,
+    "limit": 14400,
     "resources": [
       "--partition=example",
       "--nodes=1",
       "--ntasks=1",
       "--cpus-per-task=1",
       "--mem=2G",
-      "--time=00:22:00"
+      "--time=04:02:00"
     ],
     "allowed_environments": [
       "primary",
       "alternate"
-    ]
+    ],
+    "defaults": {
+      "idle_timeout": 3600
+    },
+    "ceilings": {
+      "output_bytes": 16777216,
+      "request_bytes": 4194304,
+      "notebook_bytes": 134217728,
+      "archive_bytes": 536870912,
+      "cell_timeout": 3300
+    },
+    "scale_walltime": true
   },
   "sge": {
     "nodes": [
       "worker-c"
     ],
-    "limit": 1200,
+    "limit": 14400,
     "resources": [
       "-q",
       "example.q",
       "-l",
-      "h_rt=00:22:00"
+      "h_rt=04:02:00"
     ],
     "allowed_environments": [
       "primary"
-    ]
+    ],
+    "defaults": {
+      "idle_timeout": 3600
+    },
+    "ceilings": {
+      "output_bytes": 16777216,
+      "request_bytes": 4194304,
+      "notebook_bytes": 134217728,
+      "archive_bytes": 536870912,
+      "cell_timeout": 3300
+    },
+    "scale_walltime": true
   },
   "direct": {
     "nodes": [
       "dedicated"
     ],
-    "limit": 1200,
+    "limit": 604800,
     "allowed_environments": [
       "primary",
       "alternate"
-    ]
+    ],
+    "defaults": {
+      "idle_timeout": 86400
+    },
+    "ceilings": {
+      "output_bytes": 16777216,
+      "request_bytes": 4194304,
+      "notebook_bytes": 134217728,
+      "archive_bytes": 536870912,
+      "cell_timeout": 3300
+    }
   },
   "tmux": {
     "nodes": [
       "example"
     ],
-    "limit": 1200,
+    "limit": 604800,
     "allowed_environments": [
       "primary"
-    ]
+    ],
+    "defaults": {
+      "idle_timeout": 86400
+    },
+    "ceilings": {
+      "output_bytes": 16777216,
+      "request_bytes": 4194304,
+      "notebook_bytes": 134217728,
+      "archive_bytes": 536870912,
+      "cell_timeout": 3300
+    }
   },
   "environments": {
     "primary": {

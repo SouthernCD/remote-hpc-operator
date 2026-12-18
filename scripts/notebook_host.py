@@ -70,6 +70,52 @@ def resolve_rule(policy, mode, settings):
     return rule
 
 
+MIB = 1024 * 1024
+
+
+def resolve_limits(mode, rule, settings):
+    """Skill defaults < machine defaults < project. Always apply machine caps."""
+    persistent = mode in ("direct", "tmux")
+    base = dict(seconds=604800 if persistent else 14400,
+                idle_timeout=86400 if persistent else 3600, cell_timeout=1800,
+                output_bytes=5*MIB, notebook_bytes=50*MIB, request_bytes=MIB,
+                archive_bytes=128*MIB)
+    caps = dict(seconds=rule["limit"], idle_timeout=rule["limit"], cell_timeout=3300,
+                output_bytes=16*MIB, notebook_bytes=128*MIB, request_bytes=4*MIB,
+                archive_bytes=512*MIB)
+    defaults = rule.get("defaults", {})
+    maxima = rule.get("ceilings", {})
+    require(set(defaults) <= base.keys() and set(maxima) <= base.keys()-{"seconds"},
+            "unknown machine limit")
+    require(all(type(v) is int and v>0 for v in defaults.values()), "invalid defaults")
+    caps.update(maxima)
+    require(all(type(v) is int and v > 0 for v in caps.values()), "invalid ceiling")
+    result = {}
+    for key, value in base.items():
+        cap = caps[key]
+        if key == "cell_timeout":
+            cap = min(cap, 3300, result["seconds"]-11)
+        value = settings.get(key, min(defaults.get(key, value), cap))
+        require(type(value) is int and 0 < value <= cap, "invalid or excessive "+key)
+        result[key] = value
+    require(result["cell_timeout"] >= 10 and result["output_bytes"] >= 1024
+            and result["request_bytes"] >= 1024 and result["notebook_bytes"] >= 1024
+            and result["archive_bytes"] >= result["output_bytes"], "invalid limit combination")
+    return result
+
+
+def walltime(resources, seconds):
+    """Preserve the scheduler argument style and reserve two minutes for shutdown."""
+    total = seconds + 120
+    stamp = f"{total//3600:02d}:{total//60%60:02d}:{total%60:02d}"
+    matches = [i for i, arg in enumerate(resources) if arg.startswith(("--time=", "h_rt="))]
+    require(len(matches)==1, "need one walltime argument")
+    args = list(resources)
+    i = matches[0]
+    args[i] = args[i].split("=")[0]+"="+stamp
+    return args
+
+
 class Host:
     def __init__(self, config):
         remote, settings = config["remote"], config["jupyter"]
@@ -96,15 +142,27 @@ class Host:
         self.rel = str(Path(self.cwd).relative_to(row["remote_work_root"]))
         require(self.rel != "." and re.fullmatch(r"[/a-zA-Z0-9_.-]+", self.cwd) and ".." not in self.cwd, "unsafe root")
         require(self.cwd.startswith("/") and self.cwd == str(Path(self.cwd)), "noncanonical root")
-        seconds = int(settings["seconds"])
-        wait = int(settings["cell_timeout"])
+        limits = resolve_limits(mode, rule, settings)
+        seconds = limits.pop("seconds")
+        wait = limits.pop("cell_timeout")
         port, span = settings.get("remote_port", 18880), settings.get("span", 100)
         require(10 <= wait < seconds-10 and seconds <= rule["limit"], "invalid time")
         require(1024 <= port < port+span <= 65536 and span <= 100, "invalid range")
         self.settings = dict(nodes=rule["nodes"], spec=rule["spec"], prefix=rule["prefix"],
                              seconds=seconds, wait=wait, port=port, span=span, cwd=self.cwd)
         self.base = self.cwd + "/.notebook-" + project
-        self.version = hashlib.sha256(json.dumps([mode, rule, self.settings], sort_keys=True).encode()).hexdigest()
+        old_rule = {k:v for k,v in rule.items() if k not in
+                    ("previous_limit","defaults","ceilings","scale_walltime")}
+        old_rule["limit"] = rule.get("previous_limit", rule["limit"])
+        old_settings = dict(self.settings, seconds=settings.get("seconds",1200),
+                            wait=settings.get("cell_timeout",90))
+        def fingerprint(policy, options):
+            return hashlib.sha256(json.dumps([mode, policy, options], sort_keys=True).encode()).hexdigest()
+        self.legacy_version = fingerprint(old_rule,old_settings)
+        self.settings.update(limits)
+        if mode in ("sge","slurm") and rule.get("scale_walltime"):
+            rule["resources"] = walltime(rule["resources"],seconds)
+        self.version = fingerprint(rule,self.settings)
         self.guard = f"set -eu; umask 077; cd {self.base}; test \"$(pwd -P)\" = {self.base}; "
         self.guard += 'test "$(stat -c %u .)" = "$(id -u)"; test "$(stat -c %a .)" = 700; '
         self.run = None
@@ -127,7 +185,7 @@ cd "$id"
 echo "$id"
 cat version
 cat job 2>/dev/null || echo -
-if test -f exit; then echo stopped; cat exit
+if test -f exit; then echo stopped; cat exit; if test -f shutdown; then cat shutdown; fi
 elif test -f uncertain; then echo uncertain
 elif test -d claim; then echo busy
 elif test -f ready; then
@@ -139,11 +197,16 @@ fi''').splitlines()
         if len(result) == 1:
             return {"state": result[0]}
         run, version, job, state, *more = result
-        require(version == self.version and re.fullmatch("[0-9a-f]{32}", run), "configuration changed")
+        require(re.fullmatch("[0-9a-f]{32}", run), "invalid run")
+        require(state=="stopped" or version in (self.version,self.legacy_version), "configuration changed")
         self.run = run
         info = dict(state=state, run=run, job=job, path=self.base+"/"+run)
+        if version == self.legacy_version:
+            info["legacy_service"] = True
         if more:
             info["evidence"] = json.loads(more[0])
+        if state == "stopped" and len(more)>1:
+            info["shutdown"] = json.loads(more[1])
         if state == "ready":
             evidence = info["evidence"]
             require(evidence["run"]==run and evidence["host"] in self.rule["nodes"]
@@ -223,11 +286,13 @@ python -u kernel_service.py
     def request(self, request):
         state = self.status()
         require(state["state"] == "ready", "not ready: "+state["state"])
+        require(not state.get("legacy_service") or request["action"]=="check",
+                "legacy service: inspect and finish with its original client")
         key = uuid.uuid4().hex
         wait = self.settings["wait"] + 60
         request.update(run=self.run)
-        payload = json.dumps(request).encode()
-        require(len(payload) <= 131072, "request too large")
+        payload = json.dumps(request, ensure_ascii=False).encode()
+        require(len(payload) <= self.settings["request_bytes"], "request too large")
         result = self.shell(self.guard + f'''cd {self.run}
 mkdir claim || exit 12
 test ! -e uncertain

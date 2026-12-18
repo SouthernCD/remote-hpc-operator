@@ -5,6 +5,8 @@ description: Use this skill to operate the user's documented HPC, workstation, o
 
 ## 首次安装与灾后恢复 · First install and recovery
 
+启动前用 notebookctl validate 核对[三级配置](references/managed.md)、空闲与总时限。输出截断时检查实际执行状态和超算归档，禁止据此自动重跑。OCI MCP 最长一小时，不能通过项目设置放宽。
+
 同一超算可有多个获准科研环境。每个项目独立启动 Jupyter Server，按模式白名单解析 jupyter.environment，端口自动选择。先按 [兼容规则](references/managed.md) 核对旧项目，禁止为新课题覆盖旧环境。
 
 Read [the bilingual rebuild guide](references/bootstrap.md) and [managed Jupyter v1](references/managed.md) before setup, upgrade or recovery. Keep private settings outside Git. Verify the real mount, host identity, software, current authorization and allocation. No local scientific kernels. No automatic service on project open or editing.

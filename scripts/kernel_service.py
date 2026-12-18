@@ -117,6 +117,7 @@ def start():
             "--ServerApp.ip=127.0.0.1", "--ServerApp.port=" + str(port),
             "--ServerApp.port_retries=0", "--ServerApp.open_browser=False",
             "--ServerApp.root_dir=" + cfg["cwd"], "--ServerApp.log_level=ERROR",
+            "--ZMQChannelsWebsocketConnection.limit_rate=False",
             "--MappingKernelManager.cull_idle_timeout=0"
         ], cwd=cfg["cwd"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(720):
@@ -139,12 +140,64 @@ def start():
             return dict(host=host, pid=server.pid, port=port, run=run,
                         prefix=sys.prefix, cwd=cfg["cwd"], spec=cfg["spec"],
                         job=os.getenv("SLURM_JOB_ID") or os.getenv("JOB_ID"),
-                        anonymous="denied", expires=int(time.time()+deadline-time.monotonic()))
+                        anonymous="denied", idle_timeout=cfg["idle_timeout"], expires=int(time.time()+deadline-time.monotonic()))
         raise RuntimeError("startup timeout")
     raise RuntimeError("ports unavailable")
 
 
-async def exchange(ws, code, silent=False):
+class OutputBuffer:
+    """Keep a bounded inline result. Spill complete output records in order."""
+    def __init__(self, limit, archive_limit, mid):
+        self.limit = limit
+        self.archive_limit = archive_limit
+        self.path = root / ("output-"+mid+".jsonl")
+        self.inline = []
+        self.total = self.written = 0
+        self.overflow = self.incomplete = False
+        self.preview = ""
+
+    def save(self, record):
+        if self.incomplete:
+            return
+        raw = (json.dumps(record,ensure_ascii=False)+"\n").encode()
+        if self.written+len(raw)>self.archive_limit:
+            self.incomplete = True
+            return
+        try:
+            with self.path.open("ab" if self.written else "xb") as stream:
+                stream.write(raw)
+            self.written += len(raw)
+        except OSError:
+            self.incomplete = True
+
+    def add(self, record):
+        if not self.preview and record["output_type"] == "stream":
+            self.preview = record["text"][:min(512,(self.limit-512)//6)]
+        if not self.preview and isinstance(record.get("data",{}).get("text/plain"),str):
+            self.preview = record["data"]["text/plain"][:min(512,(self.limit-512)//6)]
+        self.total += len(json.dumps(record,ensure_ascii=False).encode())+1
+        if not self.overflow and self.total<=self.limit:
+            self.inline.append(record)
+            return
+        if not self.overflow:
+            self.overflow = True
+            for previous in self.inline:
+                self.save(previous)
+            self.inline.clear()
+        self.save(record)
+
+    def finish(self):
+        if not self.overflow:
+            return self.inline, {}
+        location = str(self.path) if self.written else None
+        status = "partial or unavailable" if self.incomplete else "complete"
+        notice = f"Output exceeded {self.limit} bytes. Remote JSONL ({status}): {self.path.name}. See run directory.\n"
+        preview = self.preview
+        return [dict(output_type="stream",name="stderr",text=notice+preview)], dict(
+            truncated=True, output_bytes=self.total, archive=location, archive_complete=not self.incomplete)
+
+
+async def exchange(ws, code, silent=False, budget=None):
     mid = uuid.uuid4().hex
     message = dict(header=dict(msg_id=mid, username="client", session=run,
                                msg_type="execute_request", version="5.3",
@@ -156,8 +209,7 @@ async def exchange(ws, code, silent=False):
     await ws.write_message(json.dumps(message))
     idle = False
     reply = None
-    outputs = []
-    size = 0
+    buffer = OutputBuffer(min(cfg["output_bytes"],budget or cfg["output_bytes"]), cfg["archive_bytes"],mid)
     while not idle or reply is None:
         raw = await ws.read_message()
         require(isinstance(raw, str), "channel closed or binary output")
@@ -170,15 +222,18 @@ async def exchange(ws, code, silent=False):
         elif kind == "execute_reply":
             reply = data
         elif kind in ("stream", "error", "execute_result", "display_data"):
-            size += len(raw)
-            require(size <= 262144, "output limit; inspect remote results")
             data.pop("transient", None)
-            outputs.append(dict(output_type=kind, **data))
+            buffer.add(dict(output_type=kind, **data))
         elif kind == "clear_output":
-            outputs.clear()
+            if not buffer.overflow:
+                buffer.preview = ""
+                buffer.inline.clear()
+                buffer.total = 0
+            else:
+                buffer.save({"output_type":"clear_output"})
         elif kind in ("update_display_data", "comm_open"):
             raise RuntimeError("interactive output unsupported")
-    return reply, outputs
+    return (reply, *buffer.finish())
 
 
 async def process(req):
@@ -201,9 +256,9 @@ async def process(req):
     require(owns_listener(), "listener not owned")
     ws = await websocket_connect(HTTPRequest(
         url.replace("http:", "ws:") + "/api/kernels/" + kid + "/channels?session_id=" + uuid.uuid4().hex,
-        headers=headers, connect_timeout=10))
+        headers=headers, connect_timeout=10), max_message_size=128*1024*1024)
     try:
-        check, _ = await exchange(ws, "", True)
+        check, _, _ = await exchange(ws, "", True)
         identity = check["user_expressions"]["identity"]["data"]["text/plain"]
         prefix, cwd, node, process_id, start_ticks, boot_id = ast.literal_eval(identity)
         require(os.path.samefile(prefix, cfg["prefix"]) and os.path.samefile(cwd, cfg["cwd"])
@@ -213,9 +268,10 @@ async def process(req):
         require(binding.get("process", identity_key) == identity_key, "kernel process changed")
         require(time.monotonic()+10 < deadline, "expired before execution")
         req["sent"] = True
-        reply, outputs = await exchange(ws, req["code"])
+        reply, outputs, details = await exchange(ws, req["code"], budget=req.get("output_budget"))
         result = dict(kernel_id=kid, process=identity_key, count=reply["execution_count"], status=reply["status"],
                       cell=req["cell"], source=req["source"], host=host, cwd=cwd, prefix=prefix)
+        result.update(details)
         publish(path, result)
         return dict(result, outputs=outputs)
     finally:
@@ -231,12 +287,30 @@ try:
     info = start()
     publish("heartbeat", int(time.time()))
     publish("ready", info)
-    next_beat = time.monotonic() + 5
+    last_use = time.monotonic()
+    next_beat = last_use + 5
+    reason = "lifetime"
     while time.monotonic() < deadline and not Path("stop").exists():
         require(server.poll() is None, "server exited")
         if time.monotonic() >= next_beat:
             publish("heartbeat", int(time.time()))
             next_beat = time.monotonic() + 5
+        if time.monotonic()-last_use >= cfg["idle_timeout"] and not Path("uncertain").exists():
+            # Take the same exclusive claim as SSH before deciding to shut down.
+            try:
+                Path("claim").mkdir()
+            except FileExistsError:
+                pass
+            else:
+                try:
+                    kernels = api("kernels")
+                    if all(k.get("execution_state")=="idle" and k.get("connections")==0 for k in kernels):
+                        reason = "idle"
+                        break
+                except Exception:
+                    pass  # Lost or ambiguous state is never proof of idleness.
+                Path("claim").rmdir()
+                last_use = time.monotonic()
         for request in root.glob("*.request"):
             active = request.with_suffix(".active")
             req = {}
@@ -256,7 +330,9 @@ try:
                 Path("claim/id").unlink()
                 Path("claim").rmdir()
             active.unlink()
+            last_use = time.monotonic()
         time.sleep(1)
+    publish("shutdown", "requested" if Path("stop").exists() else reason)
 finally:
     if server and server.poll() is None:
         server.terminate()

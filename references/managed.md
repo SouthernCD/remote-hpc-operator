@@ -55,3 +55,27 @@ Run offline wrapper tests on an authorized test node with Python 3.11+ and Bash 
 ```bash
 python3 -B -m unittest discover -s tests
 ```
+
+## Three levels of limits · 三级配置
+
+Use notebookctl validate before launching. The skill provides defaults, the private machine strategy can override them in defaults and bound them in ceilings, then the project's jupyter block can set individual values. The machine field limit is the absolute ceiling on seconds. Values must be positive integers. Omitted defaults are constrained by the current ceilings. Explicit invalid or excessive project values are rejected. Changing a project does not reconfigure an existing service.
+
+先查 validate。技能提供基础值，机器私有策略用 defaults 和 ceilings 指定默认值与上限，项目在 jupyter 下按需覆盖。秒数上限沿用机器 limit 字段。使用整数字节，1 MiB 为 1048576 字节。原项目显式的 1200 秒和 90 秒继续生效，删除相应键才继承新默认值。旧配置的机器 limit 仍然有效。仅为匹配升级前的运行摘要，可把原 limit 记在 previous_limit。旧服务保留查询、检查和精确停止入口；要使用新执行保护，先核实旧任务已结束并按正常流程启动新版本。禁止擅自重启。
+
+| jupyter key | Default · 默认值 |
+|---|---|
+| seconds | direct/tmux 604800 (7 days), Slurm/SGE 14400 (4 hours) |
+| idle_timeout | direct/tmux 86400 (24 hours), Slurm/SGE 3600 (1 hour) |
+| cell_timeout | 1800 (30 minutes) |
+| output_bytes | 5242880 (5 MiB) |
+| request_bytes | 1048576 (1 MiB of serialized request) |
+| notebook_bytes | 52428800 (50 MiB, both load and save) |
+| archive_bytes | 134217728 (128 MiB per overflow archive) |
+
+For a scheduler strategy, set scale_walltime to true only with a verified --time= or h_rt= argument and an allocation policy allowing the maximum service lifetime plus 120 seconds. Without it the existing fixed request is unchanged. Check scheduler limits, remaining allocation and costs before launch. Keep the cell timeout at least 10 seconds and more than 10 seconds below the lifetime, with enough time remaining. The MCP process has a separate nonrenewable one-hour ceiling. A new call is refused when the remaining MCP budget is too short. Native tool registration should allow at least cell_timeout plus 300 seconds for dispatch and return, within the client lifetime. Long jobs belong in the scheduler.
+
+超算端按最后一次请求完成时间计算空闲期，普通 status 不续期。空闲到期时先占用该服务的请求锁，再确认所有内核都空闲且没有客户端连接。执行中、状态不明或无法查询时不会因空闲关闭。服务总时限和队列时限始终独立生效，忙碌不会无限延长。调度器模式启用 scale_walltime 后申请时长为本次服务时长加两分钟。OCI MCP 的一小时上限不随这些设置改变。
+
+Output is measured as serialized output records. If an execution exceeds its inline or remaining notebook budget, continue draining the Jupyter channel through the reply and idle notifications. Return a small notice and optional text preview, plus truncated, archive and archive_complete. The private run directory holds JSONL records, including display MIME bundles. Record the real execution status separately. A missing or incomplete archive means some output could not be retained. Never replay solely because the preview was shortened. A write exceeding the notebook limit preserves the original and returns a private staged conflict. The archive ceiling is per cell execution, not a disk quota. Unsupported binary frames, interactive widgets, transport failures, individual messages above 128 MiB and genuine timeouts still need investigation.
+
+输出超限时只写简短提示与可用的文本预览，归档保留在超算运行目录。图片以原始 MIME 数据保存，不批量下载。归档达到上限或写入失败时明确标记不完整，继续接收执行结果。不要把截断当作计算失败或自动重跑依据。归档可能含敏感数据，按项目留存政策管理。

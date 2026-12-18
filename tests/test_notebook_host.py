@@ -160,3 +160,40 @@ class HostTests(unittest.TestCase):
         (nh.PRIVATE/"sample.jupyter.json").write_text(json.dumps(policy))
         with self.assertRaises(ValueError):
             nh.Host(self.cfg)
+
+
+class LimitTests(unittest.TestCase):
+    def test_policy_precedence(self):
+        rule = dict(limit=604800,defaults=dict(cell_timeout=700),
+                    ceilings=dict(cell_timeout=900,output_bytes=2048))
+        self.assertEqual(nh.resolve_limits("direct",rule,{})["cell_timeout"],700)
+        result = nh.resolve_limits("direct",rule,dict(cell_timeout=850))
+        self.assertEqual(result["cell_timeout"],850)
+        self.assertEqual(result["output_bytes"],2048)
+        with self.assertRaises(ValueError):
+            nh.resolve_limits("direct",rule,dict(cell_timeout=901))
+
+    def test_persistent_and_scheduler(self):
+        for mode,seconds,idle in [("tmux",604800,86400),("direct",604800,86400),
+                                  ("sge",14400,3600),("slurm",14400,3600)]:
+            policy=nh.resolve_limits(mode,dict(limit=604800),{})
+            self.assertEqual((policy["seconds"],policy["idle_timeout"]),(seconds,idle))
+            self.assertEqual(policy["output_bytes"],5<<20)
+            self.assertEqual(policy["request_bytes"],1<<20)
+            self.assertEqual(policy["notebook_bytes"],50<<20)
+
+    def test_legacy(self):
+        policy=nh.resolve_limits("direct",dict(limit=1500),dict(seconds=1200,cell_timeout=90))
+        self.assertEqual((policy["seconds"],policy["cell_timeout"]),(1200,90))
+
+    def test_no_invalid_limits(self):
+        for change in (dict(seconds=1801),dict(cell_timeout=1800),dict(output_bytes=-1),
+                       dict(idle_timeout=False),dict(idle_timeout=0),dict(notebook_bytes=1)):
+            with self.assertRaises(ValueError):
+                nh.resolve_limits("sge",dict(limit=1800),change)
+
+    def test_scheduler_buffer(self):
+        self.assertEqual(nh.walltime(["-l","h_rt=00:27:00"],14400),["-l","h_rt=04:02:00"])
+        self.assertEqual(nh.walltime(["--time=00:27:00"],1200),["--time=00:22:00"])
+        with self.assertRaises(ValueError):
+            nh.walltime([],600)
