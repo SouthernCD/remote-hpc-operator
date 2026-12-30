@@ -40,6 +40,25 @@ class HostTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 nh.Host(self.cfg)
 
+    def test_lifetime_increase_keeps_original_identity(self):
+        host = self.host
+        host.mode = "tmux"
+        old = dict(host.settings, seconds=180)
+        digest = host.fingerprint(host.rule, old)
+        run = "a"*32
+        status = "\n".join((run, digest, "-", "busy"))
+        with patch.object(host, "shell", side_effect=[status, json.dumps(old)]):
+            result = host.status()
+            self.assertEqual((result["active_seconds"], result["next_seconds"]), (180,250))
+        for settings in [dict(old,wait=90),dict(old,seconds=251),dict(old,port=9911)]:
+            with patch.object(host, "shell", return_value=json.dumps(settings)), self.assertRaises(ValueError):
+                host.previous_lifetime(run,host.fingerprint(host.rule,settings))
+        with patch.object(host, "shell", return_value=json.dumps(old)), self.assertRaises(ValueError):
+            host.previous_lifetime(run,"d"*64)
+        host.mode="slurm"
+        with self.assertRaises(ValueError):
+            host.previous_lifetime(run,digest)
+
     def test_parent_escape(self):
         self.cfg["remote"]["project_root"] += "/../another"
         with self.assertRaises(ValueError):
@@ -197,3 +216,44 @@ class LimitTests(unittest.TestCase):
         self.assertEqual(nh.walltime(["--time=00:27:00"],1200),["--time=00:22:00"])
         with self.assertRaises(ValueError):
             nh.walltime([],600)
+
+
+class BudgetTests(unittest.TestCase):
+    def test_call_budget(self):
+        self.assertEqual(nh.cell_budget(1200), 1200)
+        self.assertEqual(nh.cell_budget(1200, 10), 10)
+        for value in (False, 0, 9, 1201, 20.0, "20"):
+            with self.assertRaises(ValueError):
+                nh.cell_budget(1200, value)
+
+    def test_refuse_before_ssh_dispatch(self):
+        host = nh.Host.__new__(nh.Host)
+        host.run = "a"*32
+        host.settings = dict(wait=1200)
+        ready = dict(state="ready", evidence=dict(expires=1030, per_call_timeout=True))
+        with patch.object(host, "status", return_value=ready), patch.object(host, "shell") as shell, patch.object(nh.time, "time", return_value=1000):
+            self.assertEqual(host.request(dict(action="execute", timeout=20))["failure"], "service_budget")
+            ready["evidence"].pop("per_call_timeout")
+            self.assertEqual(host.request(dict(action="execute", timeout=10))["failure"], "old_service")
+            with self.assertRaises(ValueError):
+                host.request(dict(action="execute", run="b"*32))
+            shell.assert_not_called()
+
+    def test_broker_rechecks_deadline_before_creating_a_kernel(self):
+        import ast
+        import asyncio
+        import hashlib
+        from types import SimpleNamespace
+        source = Path(nh.__file__).with_name("kernel_service.py")
+        tree = ast.parse(source.read_text())
+        tree.body = [n for n in tree.body if getattr(n,"name",None) in ("request_timeout","process","require")]
+        scope = dict(cfg={"wait":1200}, deadline=100, run="test", hashlib=hashlib, Path=Path,
+                     server=SimpleNamespace(poll=lambda:None), time=SimpleNamespace(monotonic=lambda:30))
+        exec(compile(tree,str(source),"exec"),scope)
+        req = dict(action="execute", notebook="test", kernel_id="new", timeout=60)
+        result = asyncio.run(scope["process"](req))
+        self.assertFalse(result["dispatched"])
+        self.assertEqual(result["failure"], "service_budget")
+        for bad in (True, 9, 1201):
+            with self.assertRaises(RuntimeError):
+                scope["request_timeout"](dict(timeout=bad))

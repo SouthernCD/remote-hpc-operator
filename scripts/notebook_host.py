@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -116,8 +117,14 @@ def walltime(resources, seconds):
     return args
 
 
+def cell_budget(limit, timeout=None):
+    value = limit if timeout is None else timeout
+    require(type(value) is int and 10 <= value <= limit, "invalid cell timeout")
+    return value
+
+
 class Host:
-    def __init__(self, config):
+    def __init__(self, config, checkout=None):
         remote, settings = config["remote"], config["jupyter"]
         machine = self.machine = label(remote["machine_profile"])
         project = label(config["project"]["id"])
@@ -139,8 +146,22 @@ class Host:
         require(Path(rule["activation"]).is_absolute() and Path(rule["prefix"]).is_absolute(), "absolute software paths required")
         self.alias = label(row["ssh_alias"])
         self.cwd = remote["project_root"]
-        self.rel = str(Path(self.cwd).relative_to(row["remote_work_root"]))
-        require(self.rel != "." and re.fullmatch(r"[/a-zA-Z0-9_.-]+", self.cwd) and ".." not in self.cwd, "unsafe root")
+        # Keep the original route for every project under the machine default.
+        root = Path(row["remote_work_root"])
+        self.registered = not Path(self.cwd).is_relative_to(root)
+        if self.registered:
+            entry = PRIVATE / (machine + ".projects") / project
+            require(checkout is not None and entry.is_file() and not entry.is_symlink(),
+                    "project root outside default needs private registration")
+            st = entry.stat()
+            require(st.st_uid == os.getuid() and st.st_mode & 0o777 == 0o600,
+                    "insecure project registration")
+            require(entry.read_text().splitlines() == [str(checkout), self.cwd],
+                    "project checkout or remote root differs from registration")
+            self.rel = project
+        else:
+            self.rel = str(Path(self.cwd).relative_to(root))
+        require(self.rel != "." and self.cwd != "/" and re.fullmatch(r"[/a-zA-Z0-9_.-]+", self.cwd) and ".." not in self.cwd, "unsafe root")
         require(self.cwd.startswith("/") and self.cwd == str(Path(self.cwd)), "noncanonical root")
         limits = resolve_limits(mode, rule, settings)
         seconds = limits.pop("seconds")
@@ -156,16 +177,30 @@ class Host:
         old_rule["limit"] = rule.get("previous_limit", rule["limit"])
         old_settings = dict(self.settings, seconds=settings.get("seconds",1200),
                             wait=settings.get("cell_timeout",90))
-        def fingerprint(policy, options):
-            return hashlib.sha256(json.dumps([mode, policy, options], sort_keys=True).encode()).hexdigest()
-        self.legacy_version = fingerprint(old_rule,old_settings)
+        self.legacy_version = self.fingerprint(old_rule, old_settings)
         self.settings.update(limits)
         if mode in ("sge","slurm") and rule.get("scale_walltime"):
             rule["resources"] = walltime(rule["resources"],seconds)
-        self.version = fingerprint(rule,self.settings)
+        self.version = self.fingerprint(rule, self.settings)
         self.guard = f"set -eu; umask 077; cd {self.base}; test \"$(pwd -P)\" = {self.base}; "
         self.guard += 'test "$(stat -c %u .)" = "$(id -u)"; test "$(stat -c %a .)" = 700; '
         self.run = None
+
+    def fingerprint(self, policy, options):
+        payload = json.dumps([self.mode, policy, options], sort_keys=True)
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    def previous_lifetime(self, run, version):
+        # A longer future lifetime must not detach a live direct/tmux run.
+        # Keep the original deadline. No scheduler, resource or identity drift.
+        require(self.mode in ("direct", "tmux") and re.fullmatch("[0-9a-f]{64}", version),
+                "configuration changed")
+        saved = json.loads(self.shell(self.guard + f"cd {run}; test ! -L settings; cat settings"))
+        previous = saved["seconds"]
+        require(type(previous) is int and self.settings["wait"] + 10 < previous < self.settings["seconds"]
+                and saved == dict(self.settings, seconds=previous)
+                and self.fingerprint(self.rule, saved) == version, "configuration changed")
+        return previous
 
     def shell(self, script, data=None, timeout=45):
         result = subprocess.run(["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
@@ -198,9 +233,11 @@ fi''').splitlines()
             return {"state": result[0]}
         run, version, job, state, *more = result
         require(re.fullmatch("[0-9a-f]{32}", run), "invalid run")
-        require(state=="stopped" or version in (self.version,self.legacy_version), "configuration changed")
         self.run = run
         info = dict(state=state, run=run, job=job, path=self.base+"/"+run)
+        if state != "stopped" and version not in (self.version, self.legacy_version):
+            info["active_seconds"] = self.previous_lifetime(run, version)
+            info["next_seconds"] = self.settings["seconds"]
         if version == self.legacy_version:
             info["legacy_service"] = True
         if more:
@@ -264,7 +301,9 @@ python -u kernel_service.py
                 script.write(f"#!/bin/bash\nexec bash {directory}/launch >{directory}/log 2>&1\n")
                 script.flush()
                 subprocess.run([str(HERE/"submit_existing_tmux_task.sh"), "--machine", self.machine,
-                                "--project", self.rel, "--run-id", run, "--script", script.name,
+                                "--project", self.rel,
+                                *(["--registered-cwd", self.cwd] if self.registered else []),
+                                "--run-id", run, "--script", script.name,
                                 "--non-blocking"], check=True, stdout=subprocess.PIPE,
                                env=dict(os.environ, REMOTE_HPC_OPERATOR_CONFIG_DIR=str(PRIVATE)))
         elif self.mode == "direct":
@@ -289,7 +328,17 @@ python -u kernel_service.py
         require(not state.get("legacy_service") or request["action"]=="check",
                 "legacy service: inspect and finish with its original client")
         key = uuid.uuid4().hex
-        wait = self.settings["wait"] + 60
+        timeout = cell_budget(self.settings["wait"], request.get("timeout"))
+        if request["action"] == "execute":
+            require(request.get("run", self.run) == self.run, "run changed")
+            evidence = state["evidence"]
+            if timeout != self.settings["wait"] and not evidence.get("per_call_timeout"):
+                return dict(failure="old_service", dispatched=False, run=self.run)
+            remaining = int(evidence["expires"] - time.time())
+            if remaining <= timeout + 10:
+                return dict(failure="service_budget", dispatched=False, run=self.run,
+                            timeout=timeout, remaining=remaining)
+        wait = timeout + 60
         request.update(run=self.run)
         payload = json.dumps(request, ensure_ascii=False).encode()
         require(len(payload) <= self.settings["request_bytes"], "request too large")
@@ -310,5 +359,7 @@ for i in $(seq 1 {wait}); do
 done
 exit 13''', payload, timeout=wait+20)
         data = json.loads(result)
+        if data.get("failure") == "service_budget" and data.get("dispatched") is False:
+            return data
         require("failure" not in data, str(data.get("failure"))+" "+str(data.get("detail")))
         return data

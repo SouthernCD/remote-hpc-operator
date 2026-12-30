@@ -4,12 +4,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/common.sh"
 PROJECT=""
+REGISTERED_CWD=""
 RUN_ID=""
 PAYLOAD=""
 WAIT_MODE=blocking
 usage() {
   cat <<'HELP'
-Usage: submit_existing_tmux_task.sh --machine ID --project RELPATH --script LOCAL.sh [--run-id ID] [--blocking|--non-blocking]
+Usage: submit_existing_tmux_task.sh --machine ID --project RELPATH_OR_ID [--registered-cwd EXACT_PATH] --script LOCAL.sh [--run-id ID] [--blocking|--non-blocking]
 Requires private <machine>.tmux.conf enabling this submission mode.
 Creates a new detached session on the EXISTING server, never reuses a pane.
 The session disappears on completion; durable logs/status stay in runs_root.
@@ -22,10 +23,11 @@ HELP
 }
 while (($#)); do
   case "$1" in
-    --machine|--project|--script|--run-id)
+    --machine|--project|--registered-cwd|--script|--run-id)
       (($# >= 2)) || die "missing value for $1"
       case "$1" in
         --machine) MACHINE=$2;; --project) PROJECT=$2;;
+        --registered-cwd) REGISTERED_CWD=$2;;
         --script) PAYLOAD=$2;; --run-id) RUN_ID=$2;;
       esac
       shift 2;;
@@ -44,6 +46,14 @@ bash -n -- "$PAYLOAD"
 [[ -n "$RUN_ID" ]] || RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM}"
 [[ "$RUN_ID" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die 'invalid run-id'
 [[ "$MACHINE" =~ ^[A-Za-z0-9_-]+$ ]] || die 'invalid machine id'
+if [[ -n $REGISTERED_CWD ]]; then
+  [[ $PROJECT =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die 'invalid registered project id'
+  entry="$MACHINE_CONFIG_DIR/$MACHINE.projects/$PROJECT"
+  [[ -f $entry && ! -L $entry && -O $entry && $(stat -c %a "$entry") == 600 ]] || die 'missing or insecure registration'
+  mapfile -t binding < "$entry"
+  [[ ${#binding[@]} == 2 && ${binding[1]} == "$REGISTERED_CWD" &&
+     $REGISTERED_CWD =~ ^/[a-zA-Z0-9_./-]+$ && $REGISTERED_CWD != *..* ]] || die 'unapproved project directory'
+fi
 TMUX_MODE_ENABLED=no
 TMUX_PRESERVE_SERVER=no
 TMUX_CONFIG="$MACHINE_CONFIG_DIR/$MACHINE.tmux.conf"
@@ -67,6 +77,7 @@ trap 'rm -f "$submit_output"' EXIT
   printf 'set -euo pipefail\numask 077\n'
   printf 'node=%q\nsocket=%q\nowner_uid=%q\nwork_root=%q\nruns_root=%q\nproject=%q\nrun_id=%q\nwait_mode=%q\n' \
     "$TMUX_NODE" "$TMUX_SOCKET" "$TMUX_OWNER_UID" "$REMOTE_WORK_ROOT" "$RUNS_ROOT" "$PROJECT" "$RUN_ID" "$WAIT_MODE"
+  printf 'registered_cwd=%q\n' "$REGISTERED_CWD"
   cat <<'REMOTE_SETUP'
 [[ "$(hostname -s)" == "$node" ]] || { echo 'wrong execution node' >&2; exit 1; }
 [[ "$(id -u)" == "$owner_uid" && -S "$socket" ]] || { echo 'socket/identity check failed' >&2; exit 1; }
@@ -91,9 +102,15 @@ tmx set-option -s exit-unattached off
 [[ "$(tmx show-options -sv exit-empty)" == off && "$(tmx show-options -sv exit-unattached)" == off ]] || exit 1
 # Canonical confinement rejects symlink escapes as well as ../ traversal.
 work_root=$(realpath -e "$work_root")
-work_dir=$(realpath -e "$work_root/$project")
+if [[ -n $registered_cwd ]]; then
+  work_dir=$(realpath -e "$registered_cwd")
+  [[ $work_dir == "$registered_cwd" && $work_dir != / && -d $work_dir ]] || exit 1
+else
+  work_dir=$(realpath -e "$work_root/$project")
+  [[ "$work_dir/" == "$work_root/"* ]] || exit 1
+fi
 runs_root=$(realpath -e "$runs_root")
-[[ "$work_dir/" == "$work_root/"* && "$runs_root/" == "$work_root/"* ]] || exit 1
+[[ "$runs_root/" == "$work_root/"* ]] || exit 1
 mkdir -p "$runs_root/$project"
 run_parent=$(realpath -e "$runs_root/$project")
 [[ "$run_parent/" == "$runs_root/"* ]] || exit 1

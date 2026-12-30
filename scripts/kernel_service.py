@@ -140,7 +140,7 @@ def start():
             return dict(host=host, pid=server.pid, port=port, run=run,
                         prefix=sys.prefix, cwd=cfg["cwd"], spec=cfg["spec"],
                         job=os.getenv("SLURM_JOB_ID") or os.getenv("JOB_ID"),
-                        anonymous="denied", idle_timeout=cfg["idle_timeout"], expires=int(time.time()+deadline-time.monotonic()))
+                        anonymous="denied", per_call_timeout=True, idle_timeout=cfg["idle_timeout"], expires=int(time.time()+deadline-time.monotonic()))
         raise RuntimeError("startup timeout")
     raise RuntimeError("ports unavailable")
 
@@ -236,6 +236,12 @@ async def exchange(ws, code, silent=False, budget=None):
     return (reply, *buffer.finish())
 
 
+def request_timeout(req):
+    value = req.get("timeout", cfg["wait"])
+    require(type(value) is int and 10 <= value <= cfg["wait"], "invalid cell timeout")
+    return value
+
+
 async def process(req):
     key = hashlib.sha256(req["notebook"].encode()).hexdigest()
     path = Path("binding-" + key)
@@ -249,7 +255,10 @@ async def process(req):
         require(cfg["spec"] in api("kernelspecs")["kernelspecs"], "missing kernelspec")
         return dict(info, **binding, remaining=int(deadline-time.monotonic()))
     require(req["action"] == "execute" and req["kernel_id"] == kid, "stale kernel")
-    require(time.monotonic()+cfg["wait"]+10 < deadline, "insufficient lifetime")
+    remaining = int(deadline-time.monotonic())
+    if remaining <= request_timeout(req)+10:
+        return dict(failure="service_budget", dispatched=False, remaining=remaining,
+                    timeout=request_timeout(req), run=run)
     if kid == "new":
         kid = api("kernels", {"name": cfg["spec"]})["id"]
         publish(path, {"kernel_id": kid})
@@ -269,7 +278,7 @@ async def process(req):
         require(time.monotonic()+10 < deadline, "expired before execution")
         req["sent"] = True
         reply, outputs, details = await exchange(ws, req["code"], budget=req.get("output_budget"))
-        result = dict(kernel_id=kid, process=identity_key, count=reply["execution_count"], status=reply["status"],
+        result = dict(kernel_id=kid, process=identity_key, run=run, timeout=request_timeout(req), count=reply["execution_count"], status=reply["status"],
                       cell=req["cell"], source=req["source"], host=host, cwd=cwd, prefix=prefix)
         result.update(details)
         publish(path, result)
@@ -319,7 +328,7 @@ try:
                 req = json.loads(active.read_text())
                 req["sent"] = False
                 require(req["run"] == run and abs(time.time()-req["created"]) < 30, "stale request")
-                response = asyncio.run(asyncio.wait_for(process(req), cfg["wait"]))
+                response = asyncio.run(asyncio.wait_for(process(req), request_timeout(req)))
             except Exception as exc:
                 response = {"failure": type(exc).__name__, "detail": str(exc) if type(exc) is RuntimeError else "inspect run"}
                 if req.get("sent"):

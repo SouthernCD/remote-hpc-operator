@@ -79,3 +79,28 @@ For a scheduler strategy, set scale_walltime to true only with a verified --time
 Output is measured as serialized output records. If an execution exceeds its inline or remaining notebook budget, continue draining the Jupyter channel through the reply and idle notifications. Return a small notice and optional text preview, plus truncated, archive and archive_complete. The private run directory holds JSONL records, including display MIME bundles. Record the real execution status separately. A missing or incomplete archive means some output could not be retained. Never replay solely because the preview was shortened. A write exceeding the notebook limit preserves the original and returns a private staged conflict. The archive ceiling is per cell execution, not a disk quota. Unsupported binary frames, interactive widgets, transport failures, individual messages above 128 MiB and genuine timeouts still need investigation.
 
 输出超限时只写简短提示与可用的文本预览，归档保留在超算运行目录。图片以原始 MIME 数据保存，不批量下载。归档达到上限或写入失败时明确标记不完整，继续接收执行结果。不要把截断当作计算失败或自动重跑依据。归档可能含敏感数据，按项目留存政策管理。
+
+## 项目路径登记
+
+用户指定目录优先，其次是已有项目配置，未指定时才在机器默认工作根目录下选择项目子目录。启动前将实际目录写入私有 remote.project_root。保留其他项目原有的机器配置和会话。
+默认根目录下的项目沿用原校验。对于已授权的其他目录，在 HPC 私有配置目录内使用 `<machine>.projects/<project.id>`（目录 0700，文件 0600）。两行分别为本机项目的规范绝对路径与超算项目的规范绝对路径。由操作者核实授权、目录所有权、路径及独立性后登记，勿从未核实的项目文件自动导入。备份私有登记，不提交到仓库。
+用 notebookctl validate 和 status 核对目录与状态。tmux 由 Host 传入 --project 项目 ID 和 --registered-cwd 登记路径，包装脚本再次检查路径，调度记录保留在 runs_root。节点选择、资源及软件授权不变。
+
+## Per-cell budgets and recovery · 单次超时与重连
+
+Run `validate` before launch. `start_window` is the upper bound in seconds for starting a default cell, before service startup costs. A window under 25% of the lifetime produces a warning. Review explicit short lifetimes in existing projects. Keep active settings unchanged. Only a longer direct/tmux lifetime can be staged for the next launch while idle. Status exposes active_seconds and next_seconds after verifying the original settings and policy digest. The current deadline stays fixed. For dedicated and existing tmux sessions, omit an unnecessarily short `seconds` to inherit the approved machine default. Do not increase a scheduler request without approval.
+
+直连或 tmux 服务空闲时可单独调长下次启动时限。原策略与其余设置须完全匹配，status 中 active_seconds 仍为原时长，next_seconds 仅供下次启动。其他配置变更须等旧服务结束。启动前检查 `start_window` 和 `warnings`。先确认服务为 ready。检查单元的输入、预计时长和运行授权，选择足以包含内核准备和输出收尾的整数秒数。轻量检查可选 30–60 秒。未指定时仍使用项目上限，不会自动压缩执行时间。下例只适用于已获准的短单元。
+
+```bash
+"$tools/call-mcp" "$PWD" "$NOTEBOOK" check --timeout 60
+# Inspect the result and use its exact run, sha256 and kernel_id.
+"$tools/call-mcp" "$PWD" "$NOTEBOOK" execute "$CELL_ID" "$SHA256" "$KERNEL_ID" --timeout 60 --run "$RUN_ID"
+```
+
+- `check` reports `remaining`, `max_service_timeout`, `service_ok`, `mcp_remaining`, `mcp_ok` and the requested `timeout`. Native MCP takes optional `timeout` on both tools and `run_id` on execute. A direct non-MCP connect has no MCP clock. Use 10 through the resolved `cell_timeout`, inclusive. Require more than timeout + 10 seconds on the service and timeout + 150 seconds on the MCP clock. Allow for probe and SSH latency. Check the scheduler allocation separately.
+- Use `call-mcp` for automatic recovery. It starts a supervised client per invocation. A Python caller may instead reuse `with mcp_client.Client(project, notebook) as client` and call `client.invoke(tool, arguments)`. An expired client, a broken pipe or EOF during initialization/check, or an explicit pre-dispatch MCP budget refusal permits one fresh connection. Recheck the run, hash and kernel before sending. Close the old client first. Never extend the independent 3585 + 15 second supervisor. Native tools cannot replace their host process. On an explicit `mcp_budget` refusal with `dispatched=false`, use the launcher and the same checked identifiers.
+- `service_budget` means the remote time is too short. Recheck with a shorter timeout only if justified. `old_service` means a running broker predates per-call limits. Omit the override if the full budget fits, or wait for an authorized new run. Do not automatically restart a kernel, submit another job or change project limits.
+- `execution_unknown`, an execution timeout, missing reply, conflict or connection loss after dispatch requires inspection of the original run and saved notebook. Never resubmit automatically.
+
+在 OCI 优先使用 `call-mcp`。每次执行前核对服务与 MCP 预算。仅检查阶段断线或明确尚未发送且 MCP 预算不足时，客户端自动新建一次连接，复核运行 ID、文件摘要和内核 ID。重连不会延长原 MCP 的一小时上限，也不会延长超算服务。原生 MCP 工具由宿主管理，明确未发送时可改用上述入口。旧服务不支持缩短超时，须沿用原值或待授权开启新服务。服务时间不足、实际执行超时和传输中断须分开处理。已经发出或状态不明的单元禁止自动重放。
